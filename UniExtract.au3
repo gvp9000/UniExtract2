@@ -3,7 +3,7 @@
 #AutoIt3Wrapper_Outfile=.\UniExtract.exe
 #AutoIt3Wrapper_Res_Description=Universal Extractor
 #AutoIt3Wrapper_Res_ProductName=Universal Extractor
-#AutoIt3Wrapper_Res_Fileversion=3.0.12
+#AutoIt3Wrapper_Res_Fileversion=3.0.14
 #AutoIt3Wrapper_Res_ProductVersion=%fileversion%
 #AutoIt3Wrapper_Res_CompanyName=gvp9000
 #AutoIt3Wrapper_Res_Language=1033
@@ -624,7 +624,7 @@ Func IsExe()
 
 	; Bioruebe applied Exeinfo and TrID routes before generic 7-Zip.
 	; Apply stored detector/TrID routes here so 7-Zip cannot steal or block a specific installer extractor.
-	ResolveStrictPipeline(True, False)
+	Local $sDeferredNotPacked = ResolveStrictPipeline(True, False)
 
 	If $bDeferredPeidFallback Then
 		Cout("Running deferred PEiD fallback after primary/TrID routes did not finish extraction")
@@ -642,6 +642,9 @@ Func IsExe()
 		Cout("Definitive archive corruption/broken-volume failure detected after executable 7-Zip probe; aborting further fallback scans")
 		terminate($STATUS_FAILED, $file, $TYPE_7Z, "7-Zip " & t('TERM_INSTALLER') & " " & t('TERM_PACKAGE'))
 	EndIf
+
+	; Preserve NOTPACKED only after the executable 7-Zip fallback has failed.
+	If IsString($sDeferredNotPacked) Then terminate($STATUS_NOTPACKED, $file, $sDeferredNotPacked, $sDeferredNotPacked)
 
 	; Keep broad game/resource probes late for EXEs so they do not run before known
 	; installer/SFX routes or the generic 7-Zip archive/SFX probe.
@@ -2069,6 +2072,7 @@ Func tridcompare($sFileType)
 			extract($TYPE_FORGE, "InstallForge " & t('TERM_INSTALLER'))
 
 		Case StringInStr($sFileType, "InstallShield Z archive")
+			If TryInstallShieldV3() Then terminate($STATUS_SUCCESS, $filenamefull, "unshieldv3", "InstallShield Z archive")
 			If Not ($fileext = "z") Then CreateRenamedCopy("z")
 			CheckTotalObserver('InstallShield Z ' & t('TERM_ARCHIVE'))
 
@@ -3181,6 +3185,37 @@ Func checkNSIS()
 	Return False
 EndFunc
 
+; Optional InstallShield 3.x Z extractor. Leave other formats and fallbacks unchanged.
+Func TryInstallShieldV3()
+    Local $sTool = $bindir & "unshieldv3.exe"
+    If Not FileExists($sTool) Then Return False
+
+    Local $hFile = FileOpen($file, 16)
+    If $hFile = -1 Then Return False
+    Local $bMagic = FileRead($hFile, 4)
+    FileClose($hFile)
+    If $bMagic <> Binary("0x135D658C") Then Return False
+
+    ; Extract to a temporary directory, so partial output never counts as success.
+    Local $sStage = _TempFile(@TempDir, "UniExtract_ISV3_", "")
+    If Not DirCreate($sStage) Then Return False
+    Cout("Trying unshieldv3: " & $file)
+    Local $iExit = RunWait('"' & $sTool & '" extract "' & $file & '" "' & $sStage & '"', $filedir, @SW_HIDE)
+    Local $iError = @error
+    If $iError Or $iExit <> 0 Or DirGetSize($sStage) <= 0 Then
+        Cout("unshieldv3 failed (exit=" & $iExit & ", error=" & $iError & ")")
+        DirRemove($sStage, 1)
+        Return False
+    EndIf
+
+    CreateOutdir()
+    Local $bCopied = DirCopy($sStage, $outdir, 1)
+    DirRemove($sStage, 1)
+    If Not $bCopied Then Return False
+    LogExtractorWinner("unshieldv3")
+    Return True
+EndFunc
+
 ; Determine if file can be extracted by TotalObserver
 Func CheckTotalObserver($arcdisp = 0)
 	If $observerfailed Then Return False
@@ -3523,6 +3558,7 @@ Func ResolveStrictPipeline($bApplyPrimaryAndTrid = True, $bApplyUnix = True)
 
 	Cout("Strict fallback: resolving stored detector hints")
 	$g_bStrictPipeline = False
+	Local $vDeferredNotPacked = False
 
 	If $bApplyPrimaryAndTrid And $g_sPrimaryDetectMatch <> "" Then
 		Cout("Strict fallback: applying primary detector match")
@@ -3564,6 +3600,7 @@ Func ResolveStrictPipeline($bApplyPrimaryAndTrid = True, $bApplyUnix = True)
 		ElseIf StringInStr($sSaved, "InstallScript Setup Launcher") Then
 			extract($TYPE_ISCRIPT, "InstallScript " & t('TERM_INSTALLER'))
 		ElseIf StringInStr($sSaved, "InstallShield") Then
+			If TryInstallShieldV3() Then terminate($STATUS_SUCCESS, $filenamefull, "unshieldv3", "InstallShield Z archive")
 			Cout("Strict fallback: trying detector-confirmed InstallShield non-fatally")
 			If extract($TYPE_ISEXE, "InstallShield " & t('TERM_INSTALLER'), "", True, True) Then terminate($STATUS_SUCCESS, $filenamefull, $TYPE_ISEXE, "InstallShield " & t('TERM_INSTALLER'))
 			Cout("Strict fallback: InstallShield extraction failed; preserving generic fallbacks")
@@ -3644,7 +3681,12 @@ Func ResolveStrictPipeline($bApplyPrimaryAndTrid = True, $bApplyUnix = True)
 				StringInStr($sSaved, "NOT EXE - Empty file") Or StringInStr($sSaved, "Native - System driver") Or _
 				StringInStr($sSaved, "Denuvo protector") Or StringInStr($sSaved, "Kaspersky AV Pack") Or _
 				StringInStr($sSaved, "TASM / MASM / FASM - assembler") Then
-			terminate($STATUS_NOTPACKED, $file, $sSaved, $sSaved)
+			If $isexe And Not $bApplyUnix Then
+				Cout("Strict fallback: deferring NOTPACKED until after executable 7-Zip fallback")
+				$vDeferredNotPacked = $sSaved
+			Else
+				terminate($STATUS_NOTPACKED, $file, $sSaved, $sSaved)
+			EndIf
 		ElseIf _ShouldTryAtlantisFallback($sSaved, $g_sPrimaryDetectScanner, $g_sPrimaryDetectRaw) Then
 			Cout("Strict fallback: Delphi/VCL detector hit qualifies for Atlantis FILES extractor")
 			LogDetectionWinner($g_sPrimaryDetectScanner, "Delphi/VCL custom installer candidate (FILES resource)")
@@ -3669,7 +3711,7 @@ Func ResolveStrictPipeline($bApplyPrimaryAndTrid = True, $bApplyUnix = True)
 	EndIf
 
 	$g_bStrictPipeline = True
-	Return False
+	Return $vDeferredNotPacked
 EndFunc
 
 Func CheckExt()
