@@ -1,0 +1,8 @@
+v3.0.14
+
+    Several /bin/ files updated
+    Added optional InstallShield 3.x Z archive support via unshieldv3.exe.
+    Added archive signature validation and temporary extraction staging to prevent false success.
+    Fixed premature NOTPACKED termination by allowing the 7-Zip executable fallback to run first.
+    Improved InstallShield detection routing while preserving existing extraction fallbacks.
+    Updated source line endings to Windows CRLF.
